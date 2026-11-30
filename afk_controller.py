@@ -1,312 +1,291 @@
-"""
-AFK Controller - standalone Windows screen-tracking input helper.
-
-Tracks a user-selected screen region with OpenCV template matching and can:
-- cycle weapon keys 1,3,4,5,6,7,8,9,0
-- send WASD movement based on target position (top-down mode)
-- optionally steer the mouse toward the target (camera/aim mode)
-
-Use only in games that permit input automation. This does not bypass anti-cheat
-or interact with game memory/processes.
-"""
+import ctypes
 import threading
 import time
 import tkinter as tk
 from tkinter import ttk, messagebox
 import cv2
-import numpy as np
 import mss
-import pyautogui
+import numpy as np
 
-pyautogui.FAILSAFE = True  # Move mouse to top-left corner for PyAutoGUI failsafe.
-pyautogui.PAUSE = 0
+# ==============================================================================
+# WINDOWS HARDWARE INPUT (SendInput with Scan Codes for 3D Games)
+# ==============================================================================
+user32 = ctypes.windll.user32
 
-WEAPON_KEYS = ["1", "3", "4", "5", "6", "7", "8", "9", "0"]
+INPUT_MOUSE = 0
+INPUT_KEYBOARD = 1
+KEYEVENTF_KEYUP = 0x0002
+KEYEVENTF_SCANCODE = 0x0008
+MOUSEEVENTF_MOVE = 0x0001
+
+SCAN_CODES = {
+    'w': 0x11, 'a': 0x1E, 's': 0x1F, 'd': 0x20,
+    '1': 0x02, '2': 0x03, '3': 0x04, '4': 0x05,
+    '5': 0x06, '6': 0x07, '7': 0x08, '8': 0x09,
+    '9': 0x0A, '0': 0x0B
+}
+
+ULONG_PTR = ctypes.POINTER(ctypes.c_ulong)
 
 
-class AFKController:
-    def __init__(self, root):
-        self.root = root
-        self.root.title("AFK Controller")
-        self.root.attributes("-topmost", True)
-        self.root.resizable(False, False)
+class MOUSEINPUT(ctypes.Structure):
+    _fields_ = [
+        ("dx", ctypes.c_long),
+        ("dy", ctypes.c_long),
+        ("mouseData", ctypes.c_ulong),
+        ("dwFlags", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+        ("dwExtraInfo", ULONG_PTR),
+    ]
 
-        self.running = False
-        self.stop_event = threading.Event()
-        self.tracking_event = threading.Event()
-        self.worker = None
-        self.weapon_thread = None
 
-        self.template = None
-        self.template_w = 0
-        self.template_h = 0
-        self.target_center = None
-        self.last_frame_shape = None
+class KEYBDINPUT(ctypes.Structure):
+    _fields_ = [
+        ("wVk", ctypes.c_ushort),
+        ("wScan", ctypes.c_ushort),
+        ("dwFlags", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+        ("dwExtraInfo", ULONG_PTR),
+    ]
+
+
+class HARDWAREINPUT(ctypes.Structure):
+    _fields_ = [
+        ("uMsg", ctypes.c_ulong),
+        ("wParamL", ctypes.c_ushort),
+        ("wParamH", ctypes.c_ushort),
+    ]
+
+
+class _INPUTunion(ctypes.Union):
+    _fields_ = [
+        ("mi", MOUSEINPUT),
+        ("ki", KEYBDINPUT),
+        ("hi", HARDWAREINPUT),
+    ]
+
+
+class INPUT(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_ulong),
+        ("union", _INPUTunion),
+    ]
+
+
+class InputController:
+    def __init__(self):
         self.held_keys = set()
-        self.weapon_enabled = tk.BooleanVar(value=True)
-        self.movement_enabled = tk.BooleanVar(value=True)
-        self.mouse_enabled = tk.BooleanVar(value=False)
-        self.mode = tk.StringVar(value="Top-down WASD")
-        self.weapon_interval = tk.DoubleVar(value=0.8)
-        self.deadzone = tk.IntVar(value=45)
-        self.move_speed = tk.DoubleVar(value=1.0)
-        self.mouse_gain = tk.DoubleVar(value=0.08)
-        self.status = tk.StringVar(value="Ready. Select a target first.")
+        self.lock = threading.Lock()
 
-        self._build_ui()
-        self.root.protocol("WM_DELETE_WINDOW", self.close)
-
-    def _build_ui(self):
-        pad = {"padx": 8, "pady": 4}
-        frame = ttk.Frame(self.root, padding=10)
-        frame.grid(row=0, column=0, sticky="nsew")
-
-        ttk.Label(frame, text="AFK CONTROLLER", font=("Segoe UI", 13, "bold")).grid(
-            row=0, column=0, columnspan=2, sticky="w", pady=(0, 8)
-        )
-
-        ttk.Button(frame, text="1. Select target on screen", command=self.select_target).grid(
-            row=1, column=0, columnspan=2, sticky="ew", **pad
-        )
-
-        ttk.Checkbutton(frame, text="Weapon cycling (1,3,4,5,6,7,8,9,0)",
-                        variable=self.weapon_enabled).grid(row=2, column=0, columnspan=2, sticky="w", **pad)
-        ttk.Label(frame, text="Weapon interval (seconds)").grid(row=3, column=0, sticky="w", **pad)
-        ttk.Spinbox(frame, from_=0.15, to=10.0, increment=0.05, textvariable=self.weapon_interval,
-                    width=8).grid(row=3, column=1, sticky="e", **pad)
-
-        ttk.Separator(frame).grid(row=4, column=0, columnspan=2, sticky="ew", pady=7)
-
-        ttk.Checkbutton(frame, text="Automatic character movement",
-                        variable=self.movement_enabled).grid(row=5, column=0, columnspan=2, sticky="w", **pad)
-        ttk.Label(frame, text="Movement mode").grid(row=6, column=0, sticky="w", **pad)
-        ttk.Combobox(frame, textvariable=self.mode, values=["Top-down WASD", "Mouse steer + forward"],
-                     state="readonly", width=23).grid(row=6, column=1, sticky="e", **pad)
-        ttk.Label(frame, text="Deadzone (pixels)").grid(row=7, column=0, sticky="w", **pad)
-        ttk.Spinbox(frame, from_=5, to=300, increment=5, textvariable=self.deadzone,
-                    width=8).grid(row=7, column=1, sticky="e", **pad)
-        ttk.Label(frame, text="Movement strength").grid(row=8, column=0, sticky="w", **pad)
-        ttk.Scale(frame, from_=0.2, to=2.0, variable=self.move_speed, orient="horizontal",
-                  length=140).grid(row=8, column=1, sticky="e", **pad)
-
-        ttk.Checkbutton(frame, text="Mouse tracking / camera steering",
-                        variable=self.mouse_enabled).grid(row=9, column=0, columnspan=2, sticky="w", **pad)
-        ttk.Label(frame, text="Mouse sensitivity").grid(row=10, column=0, sticky="w", **pad)
-        ttk.Scale(frame, from_=0.01, to=0.3, variable=self.mouse_gain, orient="horizontal",
-                  length=140).grid(row=10, column=1, sticky="e", **pad)
-
-        ttk.Separator(frame).grid(row=11, column=0, columnspan=2, sticky="ew", pady=7)
-
-        buttons = ttk.Frame(frame)
-        buttons.grid(row=12, column=0, columnspan=2, sticky="ew", pady=5)
-        ttk.Button(buttons, text="START", command=self.start).grid(row=0, column=0, padx=3)
-        ttk.Button(buttons, text="PAUSE", command=self.pause).grid(row=0, column=1, padx=3)
-        ttk.Button(buttons, text="STOP", command=self.stop).grid(row=0, column=2, padx=3)
-
-        ttk.Label(frame, textvariable=self.status, wraplength=310, foreground="#1b5e20").grid(
-            row=13, column=0, columnspan=2, sticky="w", padx=8, pady=(8, 2)
-        )
-        ttk.Label(frame, text="Emergency: STOP button or move mouse to top-left corner.",
-                  wraplength=310, foreground="#8a3b12").grid(
-            row=14, column=0, columnspan=2, sticky="w", padx=8, pady=(3, 0)
-        )
-
-    def capture_screen(self):
-        with mss.mss() as sct:
-            mon = sct.monitors[1]  # Primary display
-            shot = np.array(sct.grab(mon))
-            frame = cv2.cvtColor(shot, cv2.COLOR_BGRA2BGR)
-            return frame, mon
-
-    def select_target(self):
-        if self.running:
-            messagebox.showinfo("Pause first", "Stop or pause automation before selecting a target.")
+    def key_down(self, key: str):
+        sc = SCAN_CODES.get(key.lower())
+        if sc is None:
             return
-        try:
-            frame, _ = self.capture_screen()
-            roi = cv2.selectROI("Select the moving target, then press ENTER (ESC cancels)",
-                                frame, showCrosshair=True, fromCenter=False)
-            cv2.destroyAllWindows()
-            x, y, w, h = map(int, roi)
-            if w < 8 or h < 8:
-                self.status.set("Target selection cancelled.")
+        with self.lock:
+            if key in self.held_keys:
                 return
-            self.template = frame[y:y+h, x:x+w].copy()
-            self.template_h, self.template_w = self.template.shape[:2]
-            self.target_center = (x + w // 2, y + h // 2)
-            self.status.set(f"Target selected ({w} x {h}). Press START.")
-        except Exception as exc:
-            messagebox.showerror("Screen capture error", str(exc))
+            extra = ctypes.c_ulong(0)
+            ii_ = _INPUTunion()
+            ii_.ki = KEYBDINPUT(0, sc, KEYEVENTF_SCANCODE, 0, ctypes.pointer(extra))
+            x = INPUT(INPUT_KEYBOARD, ii_)
+            user32.SendInput(1, ctypes.byref(x), ctypes.sizeof(x))
+            self.held_keys.add(key)
 
-    def start(self):
-        if self.running:
+    def key_up(self, key: str):
+        sc = SCAN_CODES.get(key.lower())
+        if sc is None:
             return
-        if self.template is None:
-            messagebox.showwarning("Select a target", "Click 'Select target on screen' first.")
-            return
-        self.stop_event.clear()
-        self.running = True
-        self.worker = threading.Thread(target=self.track_loop, daemon=True)
-        self.worker.start()
-        self.weapon_thread = threading.Thread(target=self.weapon_loop, daemon=True)
-        self.weapon_thread.start()
-        self.status.set("Running. Keep the game visible on the primary monitor.")
+        with self.lock:
+            extra = ctypes.c_ulong(0)
+            ii_ = _INPUTunion()
+            ii_.ki = KEYBDINPUT(
+                0, sc, KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP, 0, ctypes.pointer(extra)
+            )
+            x = INPUT(INPUT_KEYBOARD, ii_)
+            user32.SendInput(1, ctypes.byref(x), ctypes.sizeof(x))
+            self.held_keys.discard(key)
 
-    def pause(self):
-        if self.running:
-            self.stop()
-            self.status.set("Paused. Press START to resume.")
+    def tap_key(self, key: str, duration: float = 0.04):
+        self.key_down(key)
+        time.sleep(duration)
+        self.key_up(key)
+
+    def move_mouse_relative(self, dx: int, dy: int):
+        if dx == 0 and dy == 0:
+            return
+        extra = ctypes.c_ulong(0)
+        ii_ = _INPUTunion()
+        ii_.mi = MOUSEINPUT(int(dx), int(dy), 0, MOUSEEVENTF_MOVE, 0, ctypes.pointer(extra))
+        x = INPUT(INPUT_MOUSE, ii_)
+        user32.SendInput(1, ctypes.byref(x), ctypes.sizeof(x))
 
     def release_all(self):
-        for key in list(self.held_keys):
-            try:
-                pyautogui.keyUp(key)
-            except Exception:
-                pass
-        self.held_keys.clear()
+        for key in list(SCAN_CODES.keys()):
+            self.key_up(key)
+        with self.lock:
+            self.held_keys.clear()
 
-    def stop(self):
+
+# ==============================================================================
+# SCREEN REGION SELECTOR (Drag box over target on screen)
+# ==============================================================================
+class TargetSelectorOverlay:
+    def __init__(self, parent, callback):
+        self.callback = callback
+        self.top = tk.Toplevel(parent)
+        self.top.attributes("-fullscreen", True)
+        self.top.attributes("-alpha", 0.35)
+        self.top.attributes("-topmost", True)
+        self.top.configure(bg="black")
+        self.top.config(cursor="cross")
+
+        self.canvas = tk.Canvas(self.top, bg="black", highlightthickness=0)
+        self.canvas.pack(fill=tk.BOTH, expand=True)
+
+        self.start_x = 0
+        self.start_y = 0
+        self.rect = None
+
+        self.canvas.create_text(
+            self.top.winfo_screenwidth() // 2,
+            60,
+            text="DRAG A BOX AROUND YOUR TARGET (Press ESC to cancel)",
+            fill="#00FF66",
+            font=("Segoe UI", 16, "bold"),
+        )
+
+        self.canvas.bind("<ButtonPress-1>", self.on_press)
+        self.canvas.bind("<B1-Motion>", self.on_drag)
+        self.canvas.bind("<ButtonRelease-1>", self.on_release)
+        self.top.bind("<Escape>", lambda e: self.top.destroy())
+
+    def on_press(self, event):
+        self.start_x = event.x
+        self.start_y = event.y
+        self.rect = self.canvas.create_rectangle(
+            self.start_x, self.start_y, self.start_x, self.start_y,
+            outline="#00FF66", width=2
+        )
+
+    def on_drag(self, event):
+        if self.rect:
+            self.canvas.coords(self.rect, self.start_x, self.start_y, event.x, event.y)
+
+    def on_release(self, event):
+        x1 = min(self.start_x, event.x)
+        y1 = min(self.start_y, event.y)
+        x2 = max(self.start_x, event.x)
+        y2 = max(self.start_y, event.y)
+        self.top.destroy()
+
+        if (x2 - x1) >= 10 and (y2 - y1) >= 10:
+            self.top.after(150, lambda: self.capture_template(x1, y1, x2 - x1, y2 - y1))
+
+    def capture_template(self, left, top, width, height):
+        with mss.mss() as sct:
+            monitor = {"left": int(left), "top": int(top), "width": int(width), "height": int(height)}
+            img = np.array(sct.grab(monitor))
+            gray = cv2.cvtColor(img, cv2.COLOR_BGRA2GRAY)
+            self.callback(gray, (left, top, width, height))
+
+
+# ==============================================================================
+# MAIN AFK CONTROLLER ENGINE & FLOATING OVERLAY
+# ==============================================================================
+class AFKControllerApp:
+    WEAPON_SEQUENCE = ['1', '3', '4', '5', '6', '7', '8', '9', '0']
+
+    def __init__(self, root: tk.Tk):
+        self.root = root
+        self.root.title("AFK Gaming Controller")
+        self.root.attributes("-topmost", True)
+        self.root.attributes("-alpha", 0.92)
+        self.root.configure(bg="#181A1F")
+        self.root.resizable(False, False)
+
+        self.inputs = InputController()
+
+        # State flags
         self.running = False
-        self.stop_event.set()
-        self.release_all()
-        try:
-            pyautogui.keyUp("w")
-            pyautogui.keyUp("a")
-            pyautogui.keyUp("s")
-            pyautogui.keyUp("d")
-        except Exception:
-            pass
-        self.status.set("Stopped.")
+        self.paused = False
+        self.stop_event = threading.Event()
 
-    def weapon_loop(self):
-        index = 0
-        while self.running and not self.stop_event.is_set():
-            if self.weapon_enabled.get():
-                key = WEAPON_KEYS[index % len(WEAPON_KEYS)]
-                try:
-                    pyautogui.press(key)
-                except Exception:
-                    pass
-                index += 1
-            try:
-                interval = max(0.15, min(10.0, float(self.weapon_interval.get())))
-            except Exception:
-                interval = 0.8
-            self.stop_event.wait(interval)
+        # Feature toggles
+        self.var_afk_mode = tk.BooleanVar(value=True)
+        self.var_tracking = tk.BooleanVar(value=True)
+        self.var_movement = tk.BooleanVar(value=True)
+        self.var_mouse = tk.BooleanVar(value=True)
+        self.var_weapons = tk.BooleanVar(value=True)
 
-    def set_keys(self, desired):
-        desired = set(desired)
-        for key in self.held_keys - desired:
-            pyautogui.keyUp(key)
-        for key in desired - self.held_keys:
-            pyautogui.keyDown(key)
-        self.held_keys = desired
+        # Tunable parameters
+        self.var_weapon_interval = tk.DoubleVar(value=2.0)
+        self.var_move_speed = tk.DoubleVar(value=0.85)
+        self.var_track_freq = tk.IntVar(value=30)
+        self.var_mouse_sens = tk.DoubleVar(value=0.35)
+        self.var_detect_thresh = tk.DoubleVar(value=0.65)
+        self.var_reacquire_delay = tk.DoubleVar(value=3.0)
 
-    def track_loop(self):
-        miss_count = 0
-        while self.running and not self.stop_event.is_set():
-            try:
-                frame, mon = self.capture_screen()
-                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-                template_gray = cv2.cvtColor(self.template, cv2.COLOR_BGR2GRAY)
+        # Tracking state
+        self.template = None
+        self.target_pos = None
+        self.prev_target_pos = None
+        self.target_velocity = (0.0, 0.0)
+        self.last_seen_time = 0.0
+        self.target_locked = False
+        self.status_text = tk.StringVar(value="STATUS: IDLE (F12 = Emergency Stop)")
 
-                # Search around last known position first; expand to full screen after misses.
-                fh, fw = gray.shape
-                if self.target_center and miss_count < 8:
-                    cx, cy = self.target_center
-                    radius = min(500, 140 + miss_count * 60)
-                    x1 = max(0, cx - radius - self.template_w // 2)
-                    y1 = max(0, cy - radius - self.template_h // 2)
-                    x2 = min(fw, cx + radius + self.template_w // 2)
-                    y2 = min(fh, cy + radius + self.template_h // 2)
-                    search = gray[y1:y2, x1:x2]
-                    offset_x, offset_y = x1, y1
-                else:
-                    search = gray
-                    offset_x, offset_y = 0, 0
+        self._build_ui()
+        self._start_hotkey_listener()
+        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
 
-                if search.shape[0] < self.template_h or search.shape[1] < self.template_w:
-                    miss_count += 1
-                    self.stop_event.wait(0.08)
-                    continue
+    def _build_ui(self):
+        style = ttk.Style()
+        style.theme_use("clam")
+        style.configure("TFrame", background="#181A1F")
+        style.configure("TLabel", background="#181A1F", foreground="#E6E8EC", font=("Segoe UI", 9))
+        style.configure("Header.TLabel", background="#181A1F", foreground="#61AFEF", font=("Segoe UI", 10, "bold"))
+        style.configure("TCheckbutton", background="#181A1F", foreground="#E6E8EC", font=("Segoe UI", 9))
 
-                result = cv2.matchTemplate(search, template_gray, cv2.TM_CCOEFF_NORMED)
-                _, score, _, loc = cv2.minMaxLoc(result)
-                if score < 0.55:
-                    miss_count += 1
-                    self.set_keys([])
-                    if miss_count > 20:
-                        self._set_status("Target lost. Reacquiring...")
-                    self.stop_event.wait(0.08)
-                    continue
+        main = ttk.Frame(self.root, padding=10)
+        main.pack(fill=tk.BOTH, expand=True)
 
-                miss_count = 0
-                x = offset_x + loc[0]
-                y = offset_y + loc[1]
-                self.target_center = (x + self.template_w // 2, y + self.template_h // 2)
+        # Status Banner
+        lbl_status = tk.Label(
+            main, textvariable=self.status_text, bg="#21252B", fg="#98C379",
+            font=("Segoe UI", 9, "bold"), pady=5, padx=6
+        )
+        lbl_status.pack(fill=tk.X, pady=(0, 8))
 
-                if self.movement_enabled.get():
-                    self.apply_movement(self.target_center, fw, fh)
-                else:
-                    self.set_keys([])
+        # Main Control Buttons
+        btn_frame = ttk.Frame(main)
+        btn_frame.pack(fill=tk.X, pady=(0, 8))
 
-                if self.mouse_enabled.get():
-                    self.apply_mouse(self.target_center, fw, fh)
+        tk.Button(
+            btn_frame, text="START", bg="#2E7D32", fg="white", font=("Segoe UI", 9, "bold"),
+            width=9, relief="flat", command=self.start_automation
+        ).pack(side=tk.LEFT, padx=2)
 
-                self._set_status(f"Tracking target (match {score:.2f}).")
-                self.stop_event.wait(0.04)
-            except pyautogui.FailSafeException:
-                self.stop()
-                self._set_status("Emergency stop activated.")
-                break
-            except Exception as exc:
-                self.set_keys([])
-                self._set_status(f"Tracking error: {exc}")
-                self.stop_event.wait(0.2)
-        self.set_keys([])
+        tk.Button(
+            btn_frame, text="PAUSE", bg="#D97706", fg="white", font=("Segoe UI", 9, "bold"),
+            width=9, relief="flat", command=self.toggle_pause
+        ).pack(side=tk.LEFT, padx=2)
 
-    def apply_movement(self, target, width, height):
-        tx, ty = target
-        dx = tx - width / 2
-        dy = ty - height / 2
-        dz = max(5, int(self.deadzone.get()))
-        keys = []
+        tk.Button(
+            btn_frame, text="STOP (F12)", bg="#C62828", fg="white", font=("Segoe UI", 9, "bold"),
+            width=11, relief="flat", command=self.emergency_stop
+        ).pack(side=tk.LEFT, padx=2)
 
-        if self.mode.get() == "Top-down WASD":
-            if dx > dz: keys.append("d")
-            elif dx < -dz: keys.append("a")
-            if dy > dz: keys.append("s")
-            elif dy < -dz: keys.append("w")
-        else:
-            # Typical third-person/FPS approximation: move forward and steer camera horizontally.
-            keys.append("w")
-        self.set_keys(keys)
+        # Target Selector Button
+        tk.Button(
+            main, text="Select Target on Screen", bg="#2563EB", fg="white",
+            font=("Segoe UI", 9, "bold"), relief="flat", pady=4,
+            command=self.open_target_selector
+        ).pack(fill=tk.X, pady=(0, 8))
 
-    def apply_mouse(self, target, width, height):
-        dx = target[0] - width / 2
-        dy = target[1] - height / 2
-        dz = max(5, int(self.deadzone.get()))
-        if abs(dx) < dz and abs(dy) < dz:
-            return
-        gain = max(0.01, min(0.3, float(self.mouse_gain.get())))
-        mx = int(max(-35, min(35, dx * gain)))
-        my = int(max(-25, min(25, dy * gain)))
-        if mx or my:
-            pyautogui.moveRel(mx, my, duration=0)
-
-    def _set_status(self, value):
-        self.root.after(0, lambda: self.status.set(value))
-
-    def close(self):
-        self.stop()
-        self.root.destroy()
-
-
-def main():
-    root = tk.Tk()
-    app = AFKController(root)
-    root.mainloop()
-
-
-if __name__ == "__main__":
-    main()
+        # Feature Toggles
+        ttk.Label(main, text="AUTOMATION MODULES", style="Header.TLabel").pack(anchor="w")
+        toggles = [
+            ("AFK Farming Master Mode", self.var_afk_mode),
+            ("Visual Object Tracking", self.var_tracking),
+            ("Automatic Pursuit (WASD)", self.var_movement),
+            ("Camera Mouse Control", self.var_mouse),
